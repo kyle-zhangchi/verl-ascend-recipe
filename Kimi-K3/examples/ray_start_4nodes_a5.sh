@@ -18,6 +18,8 @@ export VERL_RUN_NAME="${VERL_RUN_NAME:-kimi_k3_${KIMI_PRECISION}}"
 # Use the same container-local path on every host. Model weights link to the shared source.
 export KIMI_MODEL_VIEW="${KIMI_MODEL_VIEW:-/tmp/kimi-k3-views/${KIMI_PRECISION}-$(basename "$MODEL_PATH_DIR")}"
 export KIMI_IPC_BUCKET_MB="${KIMI_IPC_BUCKET_MB:-1024}"
+export KIMI_PROFILE_CHECK="${KIMI_PROFILE_CHECK:-0}"
+export KIMI_PROFILE_RAY_DIR="${KIMI_PROFILE_RAY_DIR:-/tmp/ray_k3_${RAY_PORT}}"
 export RAY_ADDRESS="$MASTER_ADDR:$RAY_PORT"
 
 # ==================== 环境配置 ====================
@@ -45,28 +47,34 @@ export ASCEND_PROCESS_LOG_PATH=/root/ascend
 export ASCEND_WORK_PATH=/root/ascend
 export ACL_OP_COMPILER_CACHE_DIR=/root/.cache/acl
 
-mkdir -p "$HF_MODULES_CACHE" "$TRITON_CACHE_DIR" \
-    "$TORCH_EXTENSIONS_DIR" "$TORCHINDUCTOR_CACHE_DIR" \
-    "$ASCEND_CACHE_PATH" "$ACL_OP_COMPILER_CACHE_DIR"
-
-# ==================== CANN ====================
-set +u
-
-if [[ -f /opt/kimi-k3/scripts/cann_env.sh ]]; then
-    source /opt/kimi-k3/scripts/cann_env.sh
-else
-    for setup in \
-        /usr/local/Ascend/ascend-toolkit/set_env.sh \
-        /usr/local/Ascend/nnal/atb/set_env.sh \
-        /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
-    do
-        [[ ! -f "$setup" ]] || source "$setup"
-    done
+if [[ "$KIMI_PROFILE_CHECK" != 1 ]]; then
+    mkdir -p "$HF_MODULES_CACHE" "$TRITON_CACHE_DIR" \
+        "$TORCH_EXTENSIONS_DIR" "$TORCHINDUCTOR_CACHE_DIR" \
+        "$ASCEND_CACHE_PATH" "$ACL_OP_COMPILER_CACHE_DIR"
 fi
 
-source /opt/profile1102-venv/bin/activate
+# ==================== CANN ====================
+if [[ "$KIMI_PROFILE_CHECK" != 1 ]]; then
+    set +u
 
-set -u
+    if [[ -f /opt/kimi-k3/scripts/cann_env.sh ]]; then
+        source /opt/kimi-k3/scripts/cann_env.sh
+    else
+        for setup in \
+            /usr/local/Ascend/ascend-toolkit/set_env.sh \
+            /usr/local/Ascend/nnal/atb/set_env.sh \
+            /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
+        do
+            [[ ! -f "$setup" ]] || source "$setup"
+        done
+    fi
+
+    source /opt/profile1102-venv/bin/activate
+
+    set -u
+elif [[ -x /opt/profile1102-venv/bin/python3 ]]; then
+    export PATH="/opt/profile1102-venv/bin:$PATH"
+fi
 
 # ==================== 动态库 ====================
 JEMALLOC="/usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2"
@@ -113,66 +121,73 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 export TORCHDYNAMO_DISABLE=1
 export VLLM_KV_CACHE_LAYOUT=BLNHC
 
-ulimit -n 65536
-
-# ==================== 获取本机 IP ====================
-NODE_IP=$(ip -4 -o addr show dev "$HCCL_SOCKET_IFNAME" scope global |
-    awk 'NR==1 {sub(/\/.*/, "", $4); print $4}')
+if [[ "$KIMI_PROFILE_CHECK" == 1 ]]; then
+    NODE_IP=$MASTER_ADDR
+else
+    ulimit -n 65536
+    NODE_IP=$(ip -4 -o addr show dev "$HCCL_SOCKET_IFNAME" scope global |
+        awk 'NR==1 {sub(/\/.*/, "", $4); print $4}')
+    : "${NODE_IP:?No training-network IPv4 address on selected interface}"
+fi
 
 cd "$ROOT"
 
 RUN_DIR="$ROOT/runs/$VERL_RUN_NAME"
-export VERL_CHECKPOINT_DIR="$RUN_DIR/checkpoints"
-mkdir -p "$RUN_DIR"
+export VERL_CHECKPOINT_DIR="${KIMI_PROFILE_OUTPUT:-$RUN_DIR}/checkpoints"
+if [[ "$KIMI_PROFILE_CHECK" != 1 ]]; then
+    mkdir -p "$RUN_DIR"
+fi
 
 # =====================================================
 # Head：本机 IP 等于 MASTER_ADDR
 # Worker：其他节点
 # =====================================================
 
-if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
+if [[ "$KIMI_PROFILE_CHECK" == 1 || "$NODE_IP" == "$MASTER_ADDR" ]]; then
+    if [[ "$KIMI_PROFILE_CHECK" != 1 ]]; then
 
-    echo "Starting Ray Head: $MASTER_ADDR:$RAY_PORT"
+        echo "Starting Ray Head: $MASTER_ADDR:$RAY_PORT"
 
-    ray start --head \
-        --port "$RAY_PORT" \
-        --node-ip-address "$NODE_IP" \
-        --dashboard-host 127.0.0.1 \
-        --dashboard-port 8278 \
-        --num-cpus 64 \
-        --resources '{"NPU":8}' \
-        --object-store-memory 17179869184 \
-        --temp-dir /tmp/ray_k3_w4a8
+        ray start --head \
+            --port "$RAY_PORT" \
+            --node-ip-address "$NODE_IP" \
+            --dashboard-host 127.0.0.1 \
+            --dashboard-port 8278 \
+            --num-cpus 64 \
+            --resources '{"NPU":8}' \
+            --object-store-memory 17179869184 \
+            --temp-dir "$KIMI_PROFILE_RAY_DIR"
 
-    # 只检查 Ray 存活节点数量
-    echo "Waiting for $NNODES Ray nodes..."
+        # 只检查 Ray 存活节点数量
+        echo "Waiting for $NNODES Ray nodes..."
 
-    for i in $(seq 1 360); do
-        NODE_COUNT=$(
-            ray list nodes \
-                --address=http://127.0.0.1:8278 \
-                --format=json 2>/dev/null |
-            grep -oE '"state"[[:space:]]*:[[:space:]]*"ALIVE"' |
-            wc -l || true
-        )
+        for i in $(seq 1 360); do
+            NODE_COUNT=$(
+                ray list nodes \
+                    --address=http://127.0.0.1:8278 \
+                    --format=json 2>/dev/null |
+                grep -oE '"state"[[:space:]]*:[[:space:]]*"ALIVE"' |
+                wc -l || true
+            )
 
-        NODE_COUNT=$(echo "$NODE_COUNT" | tr -d '[:space:]')
+            NODE_COUNT=$(echo "$NODE_COUNT" | tr -d '[:space:]')
 
-        echo "Ray nodes: $NODE_COUNT/$NNODES"
+            echo "Ray nodes: $NODE_COUNT/$NNODES"
 
-        if (( NODE_COUNT >= NNODES )); then
-            break
+            if (( NODE_COUNT >= NNODES )); then
+                break
+            fi
+
+            sleep 5
+        done
+
+        if (( NODE_COUNT < NNODES )); then
+            echo "Ray cluster startup timeout"
+            exit 1
         fi
 
-        sleep 5
-    done
-
-    if (( NODE_COUNT < NNODES )); then
-        echo "Ray cluster startup timeout"
-        exit 1
+        echo "Ray cluster ready. Starting training..."
     fi
-
-    echo "Ray cluster ready. Starting training..."
 
     # ==================== 训练配置 ====================
     export VERL_PROJECT_NAME=Kimi-K3-release
@@ -204,13 +219,19 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
 
     export VLLM_ASCEND_ENABLE_MC2_HIERARCHY_COMM=False
 
-    export VERL_ROLLOUT_DATA_DIR="$RUN_DIR/rollout_dump"
+    export VERL_ROLLOUT_DATA_DIR="${KIMI_PROFILE_OUTPUT:-$RUN_DIR}/rollout_dump"
 
     ROLLOUT_DATA_DIR=null
     if [[ "${VERL_SAVE_ROLLOUT:-false}" == "true" ]]; then
         ROLLOUT_DATA_DIR="$VERL_ROLLOUT_DATA_DIR"
     fi
 
+    hydra_run_dir="$RUN_DIR/hydra/$VERL_EXPERIMENT_NAME"
+    KIMI_PROFILE_OVERRIDES=()
+    if [[ -n "${KIMI_PROFILE_OUTPUT:-}" ]]; then
+        source "${KIMI_PROFILE_PACKAGE:?Set the Kimi recipe examples directory}/profile-overrides.sh"
+        hydra_run_dir="$KIMI_PROFILE_OUTPUT/hydra"
+    fi
     set +e
 
     bash "$ROOT/verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh" \
@@ -229,12 +250,25 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
         '+actor_rollout_ref.model.override_config.attn_implementation=flash_attention_2' \
         '++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[1,2,4,8,16,32,64]' \
         ++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=64 \
-        "hydra.run.dir=$RUN_DIR/hydra/$VERL_EXPERIMENT_NAME"
+        "hydra.run.dir=$hydra_run_dir" \
+        "${KIMI_PROFILE_OVERRIDES[@]}"
 
     TRAIN_EXIT=$?
     set -e
 
+    if [[ "$KIMI_PROFILE_CHECK" == 1 ]]; then
+        exit "$TRAIN_EXIT"
+    fi
+    if (( TRAIN_EXIT == 0 )) && [[ -n "${KIMI_PROFILE_OUTPUT:-}" ]]; then
+        set +e
+        python3 -B -S "$KIMI_PROFILE_PACKAGE/verify-results.py" "$KIMI_PROFILE_OUTPUT"
+        TRAIN_EXIT=$?
+        set -e
+    fi
     printf '%s\n' "$TRAIN_EXIT" > "$RUN_DIR/training_exit_code.txt"
+    if [[ -n "${KIMI_PROFILE_OUTPUT:-}" ]]; then
+        printf '%s\n' "$TRAIN_EXIT" > "$KIMI_PROFILE_OUTPUT/exit_code.txt"
+    fi
     exit "$TRAIN_EXIT"
 
 else
@@ -252,7 +286,7 @@ else
         --num-cpus 64 \
         --resources '{"NPU":8}' \
         --object-store-memory 17179869184 \
-        --temp-dir /tmp/ray_k3_w4a8
+        --temp-dir "$KIMI_PROFILE_RAY_DIR"
 
     echo "Ray Worker started."
 
