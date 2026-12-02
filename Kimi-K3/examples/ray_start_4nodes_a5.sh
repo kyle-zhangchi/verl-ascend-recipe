@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ray stop
-
-# ==================== 只修改这三个参数 ====================
-MASTER_ADDR=xxx.xxx.xxx.xxx
-RAY_PORT=xxxx
+# Set the shared checkout root, model, dataset and head training address on each node.
+export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the head training-network IP}"
+export RAY_PORT="${RAY_PORT:-4578}"
 NNODES=4
+ROOT="${KIMI_RELEASE_ROOT:-$PWD}"
+MODEL_PATH_DIR="${MODEL_PATH:?Set MODEL_PATH to the source checkpoint directory}"
+DATASET_DIR="${TRAIN_FILE:?Set TRAIN_FILE to the CountBenchQA parquet file}"
 
-# ==================== 路径配置 ====================
-ROOT=/path/to/root
-MODEL_PATH_DIR=/path/to/model/weight
-DATASET_DIR=/path/to/dataset
-
-export VERL_RUN_NAME="kimi_k3_200steps_20261109"
+export KIMI_PRECISION="${KIMI_PRECISION:-w4a8}"
+case "$KIMI_PRECISION" in
+    bf16|w4a8) ;;
+    *) echo "Unknown KIMI_PRECISION=$KIMI_PRECISION" >&2; exit 2 ;;
+esac
+export VERL_RUN_NAME="${VERL_RUN_NAME:-kimi_k3_${KIMI_PRECISION}}"
+# Use the same container-local path on every host. Model weights link to the shared source.
+export KIMI_MODEL_VIEW="${KIMI_MODEL_VIEW:-/tmp/kimi-k3-views/${KIMI_PRECISION}-$(basename "$MODEL_PATH_DIR")}"
+export KIMI_IPC_BUCKET_MB="${KIMI_IPC_BUCKET_MB:-1024}"
 export RAY_ADDRESS="$MASTER_ADDR:$RAY_PORT"
 
 # ==================== 环境配置 ====================
@@ -87,8 +91,8 @@ export RAY_USAGE_STATS_ENABLED=0
 
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
-export HCCL_SOCKET_IFNAME=enp35s0f2
-export GLOO_SOCKET_IFNAME=data0.3001
+export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-data0.172}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}"
 
 export HCCL_HOST_SOCKET_PORT_RANGE=30000-30999
 export HCCL_NPU_SOCKET_PORT_RANGE=31000-31999
@@ -134,11 +138,11 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
         --port "$RAY_PORT" \
         --node-ip-address "$NODE_IP" \
         --dashboard-host 127.0.0.1 \
-        --dashboard-port 8260 \
+        --dashboard-port 8278 \
         --num-cpus 64 \
         --resources '{"NPU":8}' \
         --object-store-memory 17179869184 \
-        --temp-dir /tmp/ray_k3
+        --temp-dir /tmp/ray_k3_w4a8
 
     # 只检查 Ray 存活节点数量
     echo "Waiting for $NNODES Ray nodes..."
@@ -146,7 +150,7 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
     for i in $(seq 1 360); do
         NODE_COUNT=$(
             ray list nodes \
-                --address=http://127.0.0.1:8260 \
+                --address=http://127.0.0.1:8278 \
                 --format=json 2>/dev/null |
             grep -oE '"state"[[:space:]]*:[[:space:]]*"ALIVE"' |
             wc -l || true
@@ -178,8 +182,8 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
     export TRAIN_FILE="$DATASET_DIR"
     export TEST_FILE="$TRAIN_FILE"
 
-    export VERL_TOTAL_TRAINING_STEPS=200
-    export VERL_SAVE_FREQ=-1
+    export VERL_TOTAL_TRAINING_STEPS="${VERL_TOTAL_TRAINING_STEPS:-3}"
+    export VERL_SAVE_FREQ="${VERL_SAVE_FREQ:--1}"
     export VERL_RESUME_MODE="${VERL_RESUME_MODE:-disable}"
     export VERL_MAX_ACTOR_CKPT_TO_KEEP=1
 
@@ -187,7 +191,7 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
     export ROLLOUT_N=4
     export PPO_MINI_BATCH_SIZE=16
 
-    export VERL_MAX_RESPONSE_LENGTH=2048
+    export VERL_MAX_RESPONSE_LENGTH="${KIMI_BENCH_RESPONSE_LENGTH:-2048}"
     export VERL_VLLM_MAX_NUM_SEQS=64
     export VERL_VLLM_MAX_NUM_BATCHED_TOKENS=8192
     export VERL_VLLM_ENFORCE_EAGER=False
@@ -195,6 +199,7 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
     export ROLLOUT_TP=8
     export ROLLOUT_DP=1
     export TURBO_EP_SIZE=8
+    export TURBO_EFSDP_SIZE=2
     export TURBO_CP_SIZE=1
 
     export VLLM_ASCEND_ENABLE_MC2_HIERARCHY_COMM=False
@@ -211,6 +216,9 @@ if [[ "$NODE_IP" == "$MASTER_ADDR" ]]; then
     bash "$ROOT/verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh" \
         "trainer.default_local_dir=$VERL_CHECKPOINT_DIR" \
         "trainer.rollout_data_dir=$ROLLOUT_DATA_DIR" \
+        data.seed=42 \
+        actor_rollout_ref.actor.data_loader_seed=42 \
+        actor_rollout_ref.rollout.seed=42 \
         actor_rollout_ref.actor.ppo_max_token_len_per_gpu=3072 \
         actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=3072 \
         "++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH" \
@@ -233,13 +241,18 @@ else
 
     echo "Starting Ray Worker: $NODE_IP"
 
+    # Each container has its own writable model view at the project path.
+    python3 "$ROOT/verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py" \
+        "$MODEL_PATH_DIR" "$KIMI_MODEL_VIEW" \
+        --precision "$KIMI_PRECISION" --code "$ROOT/FSDPTurbo/fsdp_turbo/models/kimi"
+
     ray start \
         --address "$RAY_ADDRESS" \
         --node-ip-address "$NODE_IP" \
         --num-cpus 64 \
         --resources '{"NPU":8}' \
         --object-store-memory 17179869184 \
-        --temp-dir /tmp/ray_k3
+        --temp-dir /tmp/ray_k3_w4a8
 
     echo "Ray Worker started."
 
