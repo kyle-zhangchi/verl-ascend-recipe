@@ -207,3 +207,32 @@ cd verl && git am --keep ../verl-ascend-recipe/Kimi-K3/patch/verl-separate-async
 | 最大回答长度 | 2048 tokens |
 
 ![Kimi K3 A5训练结果](src/kimi_k3_200steps_a5.png)
+
+## 6. A5 四机 BF16 与 W4A8 对照
+
+本节使用同步 GRPO。各仓库的 `kimi-k3/upstream` 指向第 1 节指定的原始提交，`kimi-k3/official-patched` 保留默认 Kimi 补丁，`kimi-k3/w4a8` 从该基线按功能逐个提交。verl 另有 `kimi-k3/official-patched-async` 保存第 4 节的可选补丁。vLLM 本体沿用固定提交 `ced6857a`。
+
+| 仓库 | W4A8 分支包含的内容 |
+| --- | --- |
+| [FSDPTurbo](https://gitcode.com/kyle_zhangchi/FSDPTurbo) | 路由专家的 K 轴 FP4 量化、分片聚合、重计算与批次缓存 |
+| [verl](https://github.com/kyle-zhangchi/verl/tree/kimi-k3/w4a8) | BF16 主权重加载、ModelSlim 专家导出、权重同步、训练配置与按步采样 |
+| [vLLM-Ascend](https://github.com/kyle-zhangchi/vllm-ascend/tree/kimi-k3/w4a8) | 专家权重图回放修复、浮点子模块精度选择与推理 profiling |
+| [recipe](https://github.com/kyle-zhangchi/verl-ascend-recipe/tree/kimi-k3/w4a8/Kimi-K3) | A5 四机入口、成对的 BF16/W4A8 配置和 checkpoint 校验 |
+
+在空的工作目录中检出以下分支。框架分支已包含本指南的默认补丁。编译和安装沿用前文与硬件匹配的镜像及依赖。
+
+```bash
+export KIMI_RELEASE_ROOT=/workspace/kimi-k3
+mkdir -p "$KIMI_RELEASE_ROOT"
+cd "$KIMI_RELEASE_ROOT"
+git clone -b kimi-k3/w4a8 https://github.com/kyle-zhangchi/verl-ascend-recipe.git
+git clone -b kimi-k3/w4a8 https://github.com/kyle-zhangchi/verl.git
+git clone -b kimi-k3/w4a8 https://gitcode.com/kyle_zhangchi/FSDPTurbo.git
+git clone -b kimi-k3/w4a8 --recurse-submodules https://github.com/kyle-zhangchi/vllm-ascend.git
+```
+
+四个容器使用相同的 `KIMI_RELEASE_ROOT`、`MODEL_PATH`、`TRAIN_FILE` 和 `MASTER_ADDR`。源模型目录应包含 BF16 主权重，W4A8 还需要匹配的 `quant_model_description.json`。每个容器从同一源权重生成自己的模型视图，可用 `KIMI_MODEL_VIEW` 指定本地目标路径。A5 默认网卡为 `data0.172`，`MASTER_ADDR` 取主节点在该网卡上的地址。
+
+- 常规训练入口为 `Kimi-K3/examples/ray_start_4nodes_a5.sh`。用 `KIMI_PRECISION=bf16` 或 `KIMI_PRECISION=w4a8` 选择模式，`VERL_TOTAL_TRAINING_STEPS` 控制步数。两组默认采用 1024 MiB 的 IPC 分桶。
+- 成对测量入口为 `Kimi-K3/examples/run_profile_4nodes_a5.sh`。参数 `check bf16` 和 `check w4a8` 仅合成 Hydra 配置并输出可比配置的 SHA-256。实际运行使用 `run <bf16|w4a8> <run-id>`，同一组四个节点使用同一 ID。
+- 测量配置固定输入上限 1024、回答长度 2048、16 个 prompt、每个 prompt 采样 4 条。第 2、5 步采集训练与 rollout，第 10 步保存 32 份 actor 模型分片并结束。输出目录为 `${KIMI_PROFILE_ROOT:-$KIMI_RELEASE_ROOT/verl/logs/kimi_k3_profile_runs}/<run-id>/<precision>/`。自然 EOS 评测使用常规入口。
