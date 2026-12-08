@@ -1,0 +1,16 @@
+--- a/fsdp_turbo/quantization/core/post_quant_weight.py
++++ b/fsdp_turbo/quantization/core/post_quant_weight.py
+@@ -65,8 +65,11 @@
+         if self._shared_w4a8_gmm_tiles:
+             tiles = self._scale_fwd
+             experts, k_tiles, n_tiles = tiles.shape
+-            scale = tiles.repeat_interleave(32, dim=2).view(experts, k_tiles // 2, 2, n_tiles * 32)
+-            return self._weight_fwd, scale.transpose(2, 3).contiguous()
++            # Broadcast the N tile directly into the final GMM layout so the
++            # expanded E8M0 scales are materialized only once.
++            paired_tiles = tiles.reshape(experts, k_tiles // 2, 2, n_tiles).transpose(2, 3)
++            scale = paired_tiles.unsqueeze(3).expand(-1, -1, -1, 32, -1).contiguous()
++            return self._weight_fwd, scale.view(experts, k_tiles // 2, n_tiles * 32, 2)
+         if self._weight_fwd is None or self._scale_fwd is None:
+             raise RuntimeError(
+                 "MXFP8 forward weight is not resident. Check the FSDP training state and recompute-aware weight phase."

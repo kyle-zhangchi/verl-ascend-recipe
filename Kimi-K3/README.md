@@ -234,5 +234,23 @@ git clone -b kimi-k3/w4a8 --recurse-submodules https://github.com/kyle-zhangchi/
 四个容器使用相同的 `KIMI_RELEASE_ROOT`、`MODEL_PATH`、`TRAIN_FILE` 和 `MASTER_ADDR`。源模型目录应包含 BF16 主权重，W4A8 还需要匹配的 `quant_model_description.json`。每个容器从同一源权重生成自己的模型视图，可用 `KIMI_MODEL_VIEW` 指定本地目标路径。A5 默认网卡为 `data0.172`，`MASTER_ADDR` 取主节点在该网卡上的地址。
 
 - 常规训练入口为 `Kimi-K3/examples/ray_start_4nodes_a5.sh`。用 `KIMI_PRECISION=bf16` 或 `KIMI_PRECISION=w4a8` 选择模式，`VERL_TOTAL_TRAINING_STEPS` 控制步数。两组默认采用 1024 MiB 的 IPC 分桶。
-- 成对测量入口为 `Kimi-K3/examples/run_profile_4nodes_a5.sh`。参数 `check bf16` 和 `check w4a8` 仅合成 Hydra 配置并输出可比配置的 SHA-256。实际运行使用 `run <bf16|w4a8> <run-id>`，同一组四个节点使用同一 ID。
+- 成对测量入口为 `Kimi-K3/examples/run_profile_4nodes_a5.sh`。参数 `check bf16` 和 `check w4a8` 仅合成 Hydra 配置并输出可比配置的 SHA-256。默认检查点模式使用 `run <bf16|w4a8> <run-id>`，同一组四个节点使用同一 ID。
 - 测量配置固定输入上限 1024、回答长度 2048、16 个 prompt、每个 prompt 采样 4 条。第 2、5 步采集训练与 rollout，第 10 步保存 32 份 actor 模型分片并结束。输出目录为 `${KIMI_PROFILE_ROOT:-$KIMI_RELEASE_ROOT/verl/logs/kimi_k3_profile_runs}/<run-id>/<precision>/`。自然 EOS 评测使用常规入口。
+
+## 7. A5 三步正式测速和单步采样
+
+同一个四机入口支持 `benchmark` 和 `benchmark-profile`。两种精度都用 1K 推 2K、rollout TP8 / DP1 / EP8、训练 eFSDP2、`BLNHC`、FlashComm1 和并发上限 64。Actor 与旧 logp 的每卡 token 上限为 4608，ref 为 3072。分桶为 4096 MiB，MLP 分块为 256 token。
+
+使用第 6 节配置的模型、数据、训练地址和工作目录。先对两种精度做 CPU 配置检查，核对输出的 `common_sha256`。正式测速用 `benchmark` 运行 3 步，关闭 checkpoint 与采样，取第 2、3 步的均值。`benchmark-profile` 在相同训练参数下仅采第 2 步，关闭自动解析，rollout 取 rank 0 上的 30 个解码 token。
+
+```bash
+entry="$KIMI_RELEASE_ROOT/verl-ascend-recipe/Kimi-K3/examples/run_profile_4nodes_a5.sh"
+bash "$entry" check bf16 a5-perf benchmark
+bash "$entry" check w4a8 a5-perf benchmark
+```
+
+四台机器分别调用 `run <bf16|w4a8> <run-id> <benchmark|benchmark-profile>`。每组四台使用同一个 ID、精度和模式，BF16 和 W4A8 依次使用空闲的 Ray 环境。输出按 `<run-id>/<preset>/<precision>` 成对保存。默认根目录为 `$KIMI_RELEASE_ROOT/verl/logs/kimi_k3_perf_runs`，也可使用 `KIMI_PROFILE_ROOT`。`verified-results.json` 保存分阶段耗时、奖励、单卡吞吐、训推一致性和配置摘要。
+
+常规 A5 入口中，`VERL_KIMI_ACTOR_MAX_TOKENS` 和 `VERL_KIMI_REF_MAX_TOKENS` 分别调整 actor 和 ref 分批。并行、并发及布局由 `ROLLOUT_TP`、`ROLLOUT_DP`、`TURBO_EFSDP_SIZE`、`VERL_VLLM_MAX_NUM_SEQS` 和 `VLLM_KV_CACHE_LAYOUT` 设置。评估 TP4 / DP2 时，vLLM-Ascend 分支包含按实际 TP 分片行数重建路由的修复。
+
+独立消融保留了两个补丁。QKV 卷积合并以前置 KDA 缓存优化为基线，BF16 在 NPU 图捕获时遇到 AICPU 参数错误。E8M0 展开以 FSDPTurbo `c0b00324` 为基线，W4A8 对照为 221.03 和 221.43 秒/步。[QKV 消融](patch/performance-experiments/kda-qkv-fusion.patch) · [Scale 消融](patch/performance-experiments/w4a8-scale-layout.patch)

@@ -119,7 +119,7 @@ export TASK_QUEUE_ENABLE=1
 export STREAMS_PER_DEVICE=32
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export TORCHDYNAMO_DISABLE=1
-export VLLM_KV_CACHE_LAYOUT=BLNHC
+export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-BLNHC}"
 
 if [[ "$KIMI_PROFILE_CHECK" == 1 ]]; then
     NODE_IP=$MASTER_ADDR
@@ -157,6 +157,11 @@ if [[ "$KIMI_PROFILE_CHECK" == 1 || "$NODE_IP" == "$MASTER_ADDR" ]]; then
             --resources '{"NPU":8}' \
             --object-store-memory 17179869184 \
             --temp-dir "$KIMI_PROFILE_RAY_DIR"
+
+        if [[ -n "${KIMI_PROFILE_OUTPUT:-}" ]]; then
+            printf '%s\n' "$RAY_ADDRESS" > "$KIMI_PROFILE_OUTPUT/.head-ready.tmp"
+            mv -- "$KIMI_PROFILE_OUTPUT/.head-ready.tmp" "$KIMI_PROFILE_OUTPUT/ray-head-ready"
+        fi
 
         # 只检查 Ray 存活节点数量
         echo "Waiting for $NNODES Ray nodes..."
@@ -207,15 +212,30 @@ if [[ "$KIMI_PROFILE_CHECK" == 1 || "$NODE_IP" == "$MASTER_ADDR" ]]; then
     export PPO_MINI_BATCH_SIZE=16
 
     export VERL_MAX_RESPONSE_LENGTH="${KIMI_BENCH_RESPONSE_LENGTH:-2048}"
-    export VERL_VLLM_MAX_NUM_SEQS=64
+    export VERL_KIMI_ACTOR_MAX_TOKENS="${VERL_KIMI_ACTOR_MAX_TOKENS:-3072}"
+    export VERL_KIMI_REF_MAX_TOKENS="${VERL_KIMI_REF_MAX_TOKENS:-3072}"
+    export VERL_VLLM_MAX_NUM_SEQS="${VERL_VLLM_MAX_NUM_SEQS:-64}"
     export VERL_VLLM_MAX_NUM_BATCHED_TOKENS=8192
     export VERL_VLLM_ENFORCE_EAGER=False
 
-    export ROLLOUT_TP=8
-    export ROLLOUT_DP=1
+    export ROLLOUT_TP="${ROLLOUT_TP:-8}"
+    export ROLLOUT_DP="${ROLLOUT_DP:-1}"
     export TURBO_EP_SIZE=8
-    export TURBO_EFSDP_SIZE=2
+    export TURBO_EFSDP_SIZE="${TURBO_EFSDP_SIZE:-2}"
     export TURBO_CP_SIZE=1
+
+    if [[ ! "$VERL_VLLM_MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "VERL_VLLM_MAX_NUM_SEQS must be a positive integer." >&2
+        exit 2
+    fi
+    capture_sizes=()
+    for size in 1 2 4 8 16 32 64; do
+        if (( size < VERL_VLLM_MAX_NUM_SEQS )); then
+            capture_sizes+=("$size")
+        fi
+    done
+    capture_sizes+=("$VERL_VLLM_MAX_NUM_SEQS")
+    capture_size_list=$(IFS=,; printf '[%s]' "${capture_sizes[*]}")
 
     export VLLM_ASCEND_ENABLE_MC2_HIERARCHY_COMM=False
 
@@ -240,16 +260,14 @@ if [[ "$KIMI_PROFILE_CHECK" == 1 || "$NODE_IP" == "$MASTER_ADDR" ]]; then
         data.seed=42 \
         actor_rollout_ref.actor.data_loader_seed=42 \
         actor_rollout_ref.rollout.seed=42 \
-        actor_rollout_ref.actor.ppo_max_token_len_per_gpu=3072 \
-        actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=3072 \
         "++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH" \
         "++ray_kwargs.ray_init.runtime_env.env_vars.IBV_DRIVERS=$IBV_DRIVERS" \
         ++ray_kwargs.ray_init.runtime_env.py_executable=/opt/profile1102-venv/bin/python3 \
         ++actor_rollout_ref.actor.fsdp_config.turbo_config.model.attn_implementation=flash_attention_2 \
         ++actor_rollout_ref.ref.fsdp_config.turbo_config.model.attn_implementation=flash_attention_2 \
         '+actor_rollout_ref.model.override_config.attn_implementation=flash_attention_2' \
-        '++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[1,2,4,8,16,32,64]' \
-        ++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=64 \
+        "++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=$capture_size_list" \
+        "++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=$VERL_VLLM_MAX_NUM_SEQS" \
         "hydra.run.dir=$hydra_run_dir" \
         "${KIMI_PROFILE_OVERRIDES[@]}"
 
@@ -261,7 +279,11 @@ if [[ "$KIMI_PROFILE_CHECK" == 1 || "$NODE_IP" == "$MASTER_ADDR" ]]; then
     fi
     if (( TRAIN_EXIT == 0 )) && [[ -n "${KIMI_PROFILE_OUTPUT:-}" ]]; then
         set +e
-        python3 -B -S "$KIMI_PROFILE_PACKAGE/verify-results.py" "$KIMI_PROFILE_OUTPUT"
+        if [[ "${KIMI_PROFILE_PRESET:-checkpoint}" == checkpoint ]]; then
+            python3 -B -S "$KIMI_PROFILE_PACKAGE/verify-results.py" "$KIMI_PROFILE_OUTPUT"
+        else
+            python3 -B "$KIMI_PROFILE_PACKAGE/verify-benchmark.py" "$KIMI_PROFILE_OUTPUT"
+        fi
         TRAIN_EXIT=$?
         set -e
     fi
@@ -279,6 +301,18 @@ else
     python3 "$ROOT/verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py" \
         "$MODEL_PATH_DIR" "$KIMI_MODEL_VIEW" \
         --precision "$KIMI_PRECISION" --code "$ROOT/FSDPTurbo/fsdp_turbo/models/kimi"
+
+    if [[ -n "${KIMI_PROFILE_OUTPUT:-}" ]]; then
+        ready_file="$KIMI_PROFILE_OUTPUT/ray-head-ready"
+        for ((attempt=0; attempt<90; attempt++)); do
+            [[ -f "$ready_file" ]] && break
+            sleep 2
+        done
+        if [[ ! -f "$ready_file" || "$(<"$ready_file")" != "$RAY_ADDRESS" ]]; then
+            echo "Timed out waiting for this run's Ray head at $RAY_ADDRESS" >&2
+            exit 1
+        fi
+    fi
 
     ray start \
         --address "$RAY_ADDRESS" \
